@@ -1,34 +1,29 @@
 # pico-usb-dac · 把 RP2040 变成 USB 声卡
 
-插上 USB，电脑里就多出一个叫 **pico-usb-dac** 的播放设备，选它出声，音频从 I2S 送到
-MAX98357A / PCM5102A。相当于一个 48 kHz / 16 bit / 立体声的 USB DAC。
+插上 USB，电脑里就多出一个叫 **pico-usb-dac** 的播放设备，选它出声，音频从 I2S 送给
+MAX98357A / PCM5102A。相当于一个 **48 kHz / 16 bit / 立体声的 USB DAC（UAC1）**。
 
-> 本工程是从 [pico-mp3](../pico-mp3)（SD 卡播放器）拆出来的姊妹工程：
-> I2S 输出、引脚、DMA 约定完全一致，只是把"SD 卡 + Helix 解码"换成了"USB 音频类"。
-> 解码交给电脑，RP2040 只做搬运，CPU 占用很低，不会再有解码余量问题。
+> 姊妹工程：[pico-mp3](../pico-mp3)（SD 卡 MP3/WAV 播放器）。I2S 输出、引脚、DMA 约定完全一致，
+> 只是把“SD 卡 + Helix 解码”换成“USB 音频类”。解码交给电脑，RP2040 只做搬运。
 
 ## 原理
 
 ```
-PC ──USB 等时端点(48k/16bit/立体声)──> tinyusb FIFO
-      ──按 I2S 节奏取数──> pico-extras audio_i2s ──I2S──> MAX98357A ──> 喇叭
+PC ──USB 等时端点(48k/16bit/立体声，1ms 一包 192 B)──> pico-extras usb_device
+      ──收包回调──> 音量/静音处理 ──> pico_audio_i2s 环形缓冲 ──I2S──> MAX98357A ──> 喇叭
 ```
 
-三个关键设计：
+- 协议栈用 **pico-extras 自带的 `usb_device`**（UAC1，仿 `pico-playground/apps/usb_sound_card`），
+  Windows/macOS/Linux 免驱。
+- 输入端点了 **同步（feedback）端点**：每 1 ms 回一个 10.14 定点的“我实际需要多少采样”，
+  主机据此微调每包长度，吸收两边晶振误差，长时间播放不会越来越空或越来越满。
+- I2S 由 `pico_audio_i2s`（PIO + DMA）驱动，双缓冲连续供数，CPU 占用很低。
 
-1. **取数节奏由 I2S 决定**。每次要装一个 128 样本的音频缓冲时才去 USB 取，
-   消费速率就是真实输出速率，主机的反馈值才准。
-2. **异步端点 + 反馈**（`AUDIO_FEEDBACK_METHOD_FIFO_COUNT`）。主机按反馈调整每帧发送量，
-   吸收晶振误差，长放几小时也不会越放越空/越放越满。
-3. **数据不够就补静音**，绝不阻塞。欠载次数在状态行里能看到。
-
-延迟：6 个缓冲 × 128 样本 ≈ 16 ms + USB 侧约 8 ms ≈ **25 ms 左右**。
+延迟：USB 侧约 1–2 ms + I2S 环形缓冲若干毫秒，实测 20 s 长播时间轴无漂移。
 
 ## 接线
 
-与 pico-mp3 完全一致：
-
-| I2S（MAX98357A / PCM5102A） | RP2040 |
+| I2S（MAX98357A / PCM5102A） | RP2040-Zero |
 | --- | --- |
 | DIN / SDIN | GP11 |
 | BCLK / BCK | GP12 |
@@ -36,68 +31,75 @@ PC ──USB 等时端点(48k/16bit/立体声)──> tinyusb FIFO
 | VIN | 5 V（VBUS） |
 | GND | GND |
 
-## 构建
+调试串口若要用：UART0 的 TX=GP0、RX=GP1，115200。
+
+## 构建与烧写
 
 ```bat
-set PICO_SDK_PATH=C:\pico-sdk-2
-set PICO_EXTRAS_PATH=C:\pico-extras
+set PICO_SDK_PATH=E:\pico-sdk-2\pico-sdk
+set PICO_EXTRAS_PATH=E:\pico-sdk-2\pico-extras
 cmake -B build -DPICO_BOARD=waveshare_rp2040_zero -G Ninja
 cmake --build build
 ```
 
-产物 `build/usb_dac.uf2`。首次烧写：按住 BOOTSEL 插 USB，把 uf2 拖到 `RPI-RP2`。
-之后固件在跑时可以直接 `picotool load -f -x build/usb_dac.uf2`。
+产物 `build/usb_dac.uf2`。
+
+烧写两种方式：
+
+1. 板子在跑固件时：`tools\enter_bootsel.ps1` 播一段“暗号音”，板子自己进 ROM BOOTSEL，
+   出现 `RPI-RP2` 盘后
+   `picotool load -x build\usb_dac.uf2`（或把 uf2 拖进 `RPI-RP2`）。
+2. 冷启动：按住 BOOTSEL 插 USB，再拖 uf2。
+
+> “暗号音”= 设备在收数回调里检查连续 8 帧 `0x7FFF` + 8 帧 `0x8000`，命中就 `reset_usb_boot()`。
+> 正常音乐不可能凑出这个图案，误触概率可忽略。
 
 ## 电脑上怎么用
 
-1. 插上板子，Windows 会自己装好（UAC2 是系统自带 `usbaudio2.sys`，不用驱动）。
-2. 右下角音量图标 → 选择输出设备 **pico-usb-dac**。
-3. 播放任意音乐/视频即可。系统音量滑块直接控制板子上的数字增益（-50…0 dB，1 dB 步进），
-   静音键也有效——这是描述符里做了 UAC2 功能单元。
-4. 所有采样率都由系统重采样到 48 kHz，所以你放 44.1k 的歌也没问题。
+1. 插上板子，系统自动识别为 **pico-usb-dac**（UAC1，系统自带 `usbaudio.sys`）。
+2. 右下角音量图标 → 输出设备选 **pico-usb-dac**。
+3. 播放任意音乐/视频。系统音量滑块直接控制板子里的数字增益（-91…0 dB，1 dB 步进，走 UAC1 功能单元），
+   静音键也有效。
+4. 所有采样率由系统重采样到 48 kHz，44.1k 的歌照样能放。
 
-## 调试串口（同一根 USB 线）
+自测脚本（WinMM 打 440 Hz 正弦）：
 
-板子同时枚举一个 CDC 串口，115200 打开能看到：
-
-```
-[boot] usb-dac ready: 48000 Hz / 16 bit / stereo
-[usb] mounted
-[usb] stream start 48k/16bit/stereo
-[stat] stream  buf=1502  in=24000 f  under=0  silence=0 f  vol=0.0 dB  fifo=336 B
+```powershell
+.\tools\play_test.ps1 -Index 0 -Rate 48000 -Seconds 10 -Volume FFFFFFFF
 ```
 
-每 2 秒一行。看三个数就够：
-
-| 字段 | 含义 |
-| --- | --- |
-| `in=NNNN f` | 这 2 秒从 USB 取到的帧数，48 kHz 时应约 96000 |
-| `under=` | 取数时数据不足的次数，正常应恒为 0 |
-| `fifo=` | 软件 FIFO 里的字节数，稳定在某几百字节说明时钟跟得上 |
-
-发一个 `b` 字母可以让板子进 BOOTSEL。
+返回 `播完=True … 实际用时 10.0s / 期望 10s` 就说明等时流跑满、没有被主机中途掐掉；
+音量字段会回读，用来验证音量控制是否生效。
 
 ## 排障
 
-**电脑里看不到设备**
-- 确认数据线不是"只充电"线；
-- 固件有兜底：15 s 内主机没认到设备就当启动失败重启，连续 3 次自动进 BOOTSEL（出现 `RPI-RP2` 盘），
-  所以描述符写错也不会把板子锁死。
-
 **有设备但没声音**
-- 先确认喇叭那侧：把音量调到 50%，播放系统提示音；
-- MAX98357A 的 SD 脚要拉高（默认就是高），GAIN 脚悬空是 9 dB；
-- 用状态行验证数据到底有没有进来：`in=` 在涨、`under=0` 就说明音频数据是通的，问题在功放/供电。
+- 先确认功放侧：MAX98357A 的 SD 脚默认拉高即开，GAIN 悬空 = 9 dB；
+- 用 `play_test.ps1` 播 440 Hz，同时摸喇叭确认；
+- 供电：功放 VIN 从 VBUS 取，并 470 µF + 100 nF，别从 3V3 取电。
 
-**咔哒声 / 偶发爆音**
-和 pico-mp3 一样优先查供电：功放 VIN 并 470 µF + 100 nF，别从 3V3 取电，SPI/USB 线远离喇叭线。
+**咔哒 / 爆音**
+优先查供电与地线（同上），其次把 USB 直插主板口，别过扩展坞。
 
-**声音一卡一卡**
-看 `under=` 是否在涨。在涨说明主机没按反馈发够数据（多发生在 USB 集线器/扩展坞后面），
-直插主板 USB 口再试。
+**设备掉了 / 认不到**
+- 换一根能传数据的线；
+- 本版固件没有自动回 BOOTSEL 的兜底（UAC1 版很稳定，不需要），若真刷坏，按住 BOOTSEL 插 USB 重刷。
+
+## 目录
+
+```
+usb_dac.c         正式固件（UAC1 声卡，I2S 输出）
+config.h          I2S 引脚
+lufa/             LUFA 的 UAC1 描述符定义（编译期用，MIT）
+tools/play_test.ps1      打测试音 + 读音量
+tools/enter_bootsel.ps1  播“暗号音”让板子进 BOOTSEL
+legacy/tinyusb/  早期 tinyusb UAC2 版（Windows 一开流就在 tud_task 里
+                  panic("ep 01 was already available")），仅留档，不参与编译
+```
 
 ## 许可
 
-- TinyUSB（MIT）：UAC2 描述符与回调结构参考其 `uac2_speaker_fb` 示例；
-- pico-extras `pico_audio_i2s`：I2S 输出；
-- 本工程代码 MIT。
+- `usb_dac.c` 基于 Raspberry Pi 官方示例 `pico-playground/apps/usb_sound_card`（BSD-3-Clause）改写；
+- LUFA `AudioClassCommon.h` / `StdDescriptors.h`：MIT（见 `lufa/LICENSE.TXT`）；
+- pico-extras `usb_device`、`pico_audio_i2s`：BSD-3-Clause；
+- 本工程改动部分 MIT。

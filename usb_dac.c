@@ -1,363 +1,676 @@
-/* usb_dac.c —— 把 RP2040 变成一个 USB 声卡（UAC2 扬声器），声音从 I2S 送出
+/*
+ * Copyright (c) 2020 Raspberry Pi (Trading) Ltd.
  *
- * 数据流：PC → USB 等时端点(48 kHz/16 bit/立体声) → tinyusb FIFO
- *        → 本文件按 I2S 的节奏取数 → pico-extras audio_i2s → MAX98357A / PCM5102A
- *
- * 关键点
- *  - 取数节奏由 I2S 决定（不是由 USB 决定）：每次要装一个 audio_buffer 时才去 USB 取，
- *    这样"消费速率"就是真实输出速率，类驱动据此算出的反馈值才是准的。
- *  - 异步端点 + 反馈（AUDIO_FEEDBACK_METHOD_FIFO_COUNT）：主机按反馈调整每帧发送量，
- *    吸收晶振误差，长时间播放不会累积漂移。
- *  - USB 数据不够时补静音并计数，不阻塞、不死等。
- *
- * 同一根 USB 线还带一个 CDC 串口，用来打印状态（收到多少字节、欠载次数、音量）。
- *
- * 许可：TinyUSB (MIT) 的 UAC2 描述符与回调结构，pico-extras 的 I2S 驱动。
+ * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include <stdio.h>
-#include <stdarg.h>
-#include <string.h>
-#include <math.h>
 
-#include "config.h"          /* 必须先于 audio_i2s.h：它只在未定义时才给默认引脚 */
-
+#include "config.h"          /* I2S 引脚：DIN=GP11 BCLK=GP12 LRCLK=GP13 */
 #include "pico/stdlib.h"
+#include "pico/usb_device.h"
+#include "pico/audio.h"
+#include "pico/audio_i2s.h"
+#include "pico/multicore.h"
 #include "pico/bootrom.h"
 #include "hardware/clocks.h"
-#include "hardware/watchdog.h"
-#include "hardware/pio.h"
-#include "pico/audio_i2s.h"
+#include "lufa/AudioClassCommon.h"
 
-#include "tusb.h"
-#include "usb_descriptors.h"
+// todo forget why this is using core 1 for sound: presumably not necessary
+// todo noop when muted
 
-/* ---------------- 音频参数 ---------------- */
-#define SAMPLES_PER_BUFFER 128                    /* 2.67 ms @48k */
-#define POOL_BUFFERS       6                      /* 约 16 ms 队列 */
-#define FRAME_BYTES        (USB_CHANNELS * USB_BYTES_PER_SAMPLE)
+CU_REGISTER_DEBUG_PINS(audio_timing)
 
-static struct audio_buffer_pool *ap = NULL;
-static audio_format_t *g_fmt = NULL;
+// ---- select at most one ---
+//CU_SELECT_DEBUG_PINS(audio_timing)
 
-/* ---------------- 状态统计 ---------------- */
-static volatile uint32_t frames_in = 0;       /* 从 USB 取到的帧数 */
-static volatile uint32_t buffers_out = 0;     /* 已交给 I2S 的缓冲数 */
-static volatile uint32_t underruns = 0;       /* 取数时数据不足的次数 */
-static volatile uint32_t silence_frames = 0;  /* 补静音的帧数 */
-static volatile bool streaming = false;       /* 主机是否已切到 alt=1 */
+// todo make descriptor strings should probably belong to the configs
+static char *descriptor_strings[] =
+        {
+                "sunnybona",
+                "pico-usb-dac",
+                "0123456789AB"
+        };
 
-/* ---------------- 音量 / 静音（UAC2 功能单元） ---------------- */
-static volatile int16_t volume_q8[USB_CHANNELS + 1];   /* 1/256 dB，下标 0 = master */
-static volatile bool mute_on[USB_CHANNELS + 1];
-static float gain_now = 1.0f;
-static float gain_cached = -1.0f;
+// todo fix these
+#define VENDOR_ID   0x2e8au
+#define PRODUCT_ID  0x4010u
 
-static void gain_update(void)
-{
-    int16_t v = volume_q8[0];
-    bool m = mute_on[0];
-    float g = m ? 0.0f : powf(10.0f, ((float) v / 256.0f) / 20.0f);
-    if (g > 1.0f) g = 1.0f;      /* 描述符里最大 0 dB，保险起见再限一次 */
-    gain_cached = g;
-}
+#define AUDIO_OUT_ENDPOINT  0x01U
+#define AUDIO_IN_ENDPOINT   0x82U
 
-/* ---------------- CDC 打印 ---------------- */
-static void dbg(const char *fmt, ...)
-{
-    if (!tud_cdc_connected()) return;
-    char buf[192];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    if (n > 0) {
-        tud_cdc_write(buf, (uint32_t) n);
-        tud_cdc_write_flush();
+#undef AUDIO_SAMPLE_FREQ
+#define AUDIO_SAMPLE_FREQ(frq) (uint8_t)(frq), (uint8_t)((frq >> 8)), (uint8_t)((frq >> 16))
+
+#define AUDIO_MAX_PACKET_SIZE(freq) (uint8_t)(((freq + 999) / 1000) * 4)
+#define FEATURE_MUTE_CONTROL 1u
+#define FEATURE_VOLUME_CONTROL 2u
+
+#define ENDPOINT_FREQ_CONTROL 1u
+
+struct audio_device_config {
+    struct usb_configuration_descriptor descriptor;
+    struct usb_interface_descriptor ac_interface;
+    struct __packed {
+        USB_Audio_StdDescriptor_Interface_AC_t core;
+        USB_Audio_StdDescriptor_InputTerminal_t input_terminal;
+        USB_Audio_StdDescriptor_FeatureUnit_t feature_unit;
+        USB_Audio_StdDescriptor_OutputTerminal_t output_terminal;
+    } ac_audio;
+    struct usb_interface_descriptor as_zero_interface;
+    struct usb_interface_descriptor as_op_interface;
+    struct __packed {
+        USB_Audio_StdDescriptor_Interface_AS_t streaming;
+        struct __packed {
+            USB_Audio_StdDescriptor_Format_t core;
+            USB_Audio_SampleFreq_t freqs[2];
+        } format;
+    } as_audio;
+    struct __packed {
+        struct usb_endpoint_descriptor_long core;
+        USB_Audio_StdDescriptor_StreamEndpoint_Spc_t audio;
+    } ep1;
+    struct usb_endpoint_descriptor_long ep2;
+};
+
+static const struct audio_device_config audio_device_config = {
+        .descriptor = {
+                .bLength             = sizeof(audio_device_config.descriptor),
+                .bDescriptorType     = DTYPE_Configuration,
+                .wTotalLength        = sizeof(audio_device_config),
+                .bNumInterfaces      = 2,
+                .bConfigurationValue = 0x01,
+                .iConfiguration      = 0x00,
+                .bmAttributes        = 0x80,
+                .bMaxPower           = 0x32,
+        },
+        .ac_interface = {
+                .bLength            = sizeof(audio_device_config.ac_interface),
+                .bDescriptorType    = DTYPE_Interface,
+                .bInterfaceNumber   = 0x00,
+                .bAlternateSetting  = 0x00,
+                .bNumEndpoints      = 0x00,
+                .bInterfaceClass    = AUDIO_CSCP_AudioClass,
+                .bInterfaceSubClass = AUDIO_CSCP_ControlSubclass,
+                .bInterfaceProtocol = AUDIO_CSCP_ControlProtocol,
+                .iInterface         = 0x00,
+        },
+        .ac_audio = {
+                .core = {
+                        .bLength = sizeof(audio_device_config.ac_audio.core),
+                        .bDescriptorType = AUDIO_DTYPE_CSInterface,
+                        .bDescriptorSubtype = AUDIO_DSUBTYPE_CSInterface_Header,
+                        .bcdADC = VERSION_BCD(1, 0, 0),
+                        .wTotalLength = sizeof(audio_device_config.ac_audio),
+                        .bInCollection = 1,
+                        .bInterfaceNumbers = 1,
+                },
+                .input_terminal = {
+                        .bLength = sizeof(audio_device_config.ac_audio.input_terminal),
+                        .bDescriptorType = AUDIO_DTYPE_CSInterface,
+                        .bDescriptorSubtype = AUDIO_DSUBTYPE_CSInterface_InputTerminal,
+                        .bTerminalID = 1,
+                        .wTerminalType = AUDIO_TERMINAL_STREAMING,
+                        .bAssocTerminal = 0,
+                        .bNrChannels = 2,
+                        .wChannelConfig = AUDIO_CHANNEL_LEFT_FRONT | AUDIO_CHANNEL_RIGHT_FRONT,
+                        .iChannelNames = 0,
+                        .iTerminal = 0,
+                },
+                .feature_unit = {
+                        .bLength = sizeof(audio_device_config.ac_audio.feature_unit),
+                        .bDescriptorType = AUDIO_DTYPE_CSInterface,
+                        .bDescriptorSubtype = AUDIO_DSUBTYPE_CSInterface_Feature,
+                        .bUnitID = 2,
+                        .bSourceID = 1,
+                        .bControlSize = 1,
+                        .bmaControls = {AUDIO_FEATURE_MUTE | AUDIO_FEATURE_VOLUME, 0, 0},
+                        .iFeature = 0,
+                },
+                .output_terminal = {
+                        .bLength = sizeof(audio_device_config.ac_audio.output_terminal),
+                        .bDescriptorType = AUDIO_DTYPE_CSInterface,
+                        .bDescriptorSubtype = AUDIO_DSUBTYPE_CSInterface_OutputTerminal,
+                        .bTerminalID = 3,
+                        .wTerminalType = AUDIO_TERMINAL_OUT_SPEAKER,
+                        .bAssocTerminal = 0,
+                        .bSourceID = 2,
+                        .iTerminal = 0,
+                },
+        },
+        .as_zero_interface = {
+                .bLength            = sizeof(audio_device_config.as_zero_interface),
+                .bDescriptorType    = DTYPE_Interface,
+                .bInterfaceNumber   = 0x01,
+                .bAlternateSetting  = 0x00,
+                .bNumEndpoints      = 0x00,
+                .bInterfaceClass    = AUDIO_CSCP_AudioClass,
+                .bInterfaceSubClass = AUDIO_CSCP_AudioStreamingSubclass,
+                .bInterfaceProtocol = AUDIO_CSCP_ControlProtocol,
+                .iInterface         = 0x00,
+        },
+        .as_op_interface = {
+                .bLength            = sizeof(audio_device_config.as_op_interface),
+                .bDescriptorType    = DTYPE_Interface,
+                .bInterfaceNumber   = 0x01,
+                .bAlternateSetting  = 0x01,
+                .bNumEndpoints      = 0x02,
+                .bInterfaceClass    = AUDIO_CSCP_AudioClass,
+                .bInterfaceSubClass = AUDIO_CSCP_AudioStreamingSubclass,
+                .bInterfaceProtocol = AUDIO_CSCP_ControlProtocol,
+                .iInterface         = 0x00,
+        },
+        .as_audio = {
+                .streaming = {
+                        .bLength = sizeof(audio_device_config.as_audio.streaming),
+                        .bDescriptorType = AUDIO_DTYPE_CSInterface,
+                        .bDescriptorSubtype = AUDIO_DSUBTYPE_CSInterface_General,
+                        .bTerminalLink = 1,
+                        .bDelay = 1,
+                        .wFormatTag = 1, // PCM
+                },
+                .format = {
+                        .core = {
+                                .bLength = sizeof(audio_device_config.as_audio.format),
+                                .bDescriptorType = AUDIO_DTYPE_CSInterface,
+                                .bDescriptorSubtype = AUDIO_DSUBTYPE_CSInterface_FormatType,
+                                .bFormatType = 1,
+                                .bNrChannels = 2,
+                                .bSubFrameSize = 2,
+                                .bBitResolution = 16,
+                                .bSampleFrequencyType = count_of(audio_device_config.as_audio.format.freqs),
+                        },
+                        .freqs = {
+                                AUDIO_SAMPLE_FREQ(48000)
+                        },
+                },
+        },
+        .ep1 = {
+                .core = {
+                        .bLength          = sizeof(audio_device_config.ep1.core),
+                        .bDescriptorType  = DTYPE_Endpoint,
+                        .bEndpointAddress = AUDIO_OUT_ENDPOINT,
+                        .bmAttributes     = 5,
+                        .wMaxPacketSize   = AUDIO_MAX_PACKET_SIZE(AUDIO_FREQ_MAX),
+                        .bInterval        = 1,
+                        .bRefresh         = 0,
+                        .bSyncAddr        = AUDIO_IN_ENDPOINT,
+                },
+                .audio = {
+                        .bLength = sizeof(audio_device_config.ep1.audio),
+                        .bDescriptorType = AUDIO_DTYPE_CSEndpoint,
+                        .bDescriptorSubtype = AUDIO_DSUBTYPE_CSEndpoint_General,
+                        .bmAttributes = 1,
+                        .bLockDelayUnits = 0,
+                        .wLockDelay = 0,
+                }
+        },
+        .ep2 = {
+                .bLength          = sizeof(audio_device_config.ep2),
+                .bDescriptorType  = 0x05,
+                .bEndpointAddress = AUDIO_IN_ENDPOINT,
+                .bmAttributes     = 0x11,
+                .wMaxPacketSize   = 3,
+                .bInterval        = 0x01,
+                .bRefresh         = 2,
+                .bSyncAddr        = 0,
+        },
+};
+
+static struct usb_interface ac_interface;
+static struct usb_interface as_op_interface;
+static struct usb_endpoint ep_op_out, ep_op_sync;
+
+static const struct usb_device_descriptor boot_device_descriptor = {
+        .bLength            = 18,
+        .bDescriptorType    = 0x01,
+        .bcdUSB             = 0x0110,
+        .bDeviceClass       = 0x00,
+        .bDeviceSubClass    = 0x00,
+        .bDeviceProtocol    = 0x00,
+        .bMaxPacketSize0    = 0x40,
+        .idVendor           = VENDOR_ID,
+        .idProduct          = PRODUCT_ID,
+        .bcdDevice          = 0x0200,
+        .iManufacturer      = 0x01,
+        .iProduct           = 0x02,
+        .iSerialNumber      = 0x03,
+        .bNumConfigurations = 0x01,
+};
+
+const char *_get_descriptor_string(uint index) {
+    if (index <= count_of(descriptor_strings)) {
+        return descriptor_strings[index - 1];
+    } else {
+        return "";
     }
 }
 
-/* ---------------- I2S ---------------- */
-static struct audio_buffer_pool *init_audio(uint32_t fs_hz)
-{
-    static audio_format_t audio_format;
-    static struct audio_buffer_format producer_format;
-    static struct audio_i2s_config config;
+static struct {
+    uint32_t freq;
+    int16_t volume;
+    int16_t vol_mul;
+    bool mute;
+} audio_state = {
+        .freq = 48000,
+};
 
-    audio_format.format        = AUDIO_BUFFER_FORMAT_PCM_S16;
-    audio_format.sample_freq   = fs_hz;
-    audio_format.channel_count = USB_CHANNELS;
-    g_fmt = &audio_format;
+static struct audio_buffer_pool *producer_pool;
 
-    producer_format.format        = &audio_format;
-    producer_format.sample_stride = FRAME_BYTES;
+/* ---- “进 BOOTSEL”暗号 ----------------------------------------------------
+   主机播一段“纯直流台阶”：先 ~30 ms 全 +满幅、再 ~30 ms 全 -满幅。
+   判定用“平坦 + 接近满幅”（包内 max-min 很小），所以音量缩放/重采样/抖动都不影响，
+   而真实音乐不可能有 30 ms 一点不动的直流。命中就 reset_usb_boot()。
+   （Windows 的音频引擎会把样本重采样+限幅，所以不能用“精确样本值”做暗号。） */
+static uint8_t g_dc_hi_run;
 
-    struct audio_buffer_pool *pp = audio_new_producer_pool(&producer_format, POOL_BUFFERS, SAMPLES_PER_BUFFER);
-    if (!pp) return NULL;
-
-    config.data_pin       = PICO_AUDIO_I2S_DATA_PIN;
-    config.clock_pin_base = PICO_AUDIO_I2S_CLOCK_PIN_BASE;
-    config.dma_channel    = 0;
-    config.pio_sm         = 0;
-
-    if (!audio_i2s_setup(&audio_format, &config)) return NULL;
-    if (!audio_i2s_connect(pp)) return NULL;
-    audio_i2s_set_enabled(true);
-    return pp;
-}
-
-/* ====================================================================
- * TinyUSB 回调
- * ==================================================================== */
-
-/* 时钟源：只对外报一个固定 48 kHz */
-static bool clk_get_req(uint8_t rhport, audio_control_request_t const *request)
-{
-    if (request->bControlSelector == AUDIO_CS_CTRL_SAM_FREQ) {
-        if (request->bRequest == AUDIO_CS_REQ_CUR) {
-            audio_control_cur_4_t cur = { (int32_t) tu_htole32(USB_AC_FS) };
-            return tud_audio_buffer_and_schedule_control_xfer(rhport,
-                       (tusb_control_request_t const *) request, &cur, sizeof(cur));
-        }
-        if (request->bRequest == AUDIO_CS_REQ_RANGE) {
-            audio_control_range_4_n_t(1) range = { .wNumSubRanges = tu_htole16(1) };
-            range.subrange[0].bMin = (int32_t) USB_AC_FS;
-            range.subrange[0].bMax = (int32_t) USB_AC_FS;
-            range.subrange[0].bRes = 0;
-            return tud_audio_buffer_and_schedule_control_xfer(rhport,
-                       (tusb_control_request_t const *) request, &range, sizeof(range));
-        }
-    } else if (request->bControlSelector == AUDIO_CS_CTRL_CLK_VALID &&
-               request->bRequest == AUDIO_CS_REQ_CUR) {
-        audio_control_cur_1_t valid = { .bCur = 1 };
-        return tud_audio_buffer_and_schedule_control_xfer(rhport,
-                   (tusb_control_request_t const *) request, &valid, sizeof(valid));
+static void bootsel_marker_check(struct usb_buffer *b) {
+    if (b->data_len < 32 || (b->data_len & 3u)) return;
+    int16_t const *p = (int16_t const *) b->data;
+    int n = (int) b->data_len / 2;
+    int16_t mn = p[0], mx = p[0];
+    for (int i = 1; i < n; i++) {
+        if (p[i] < mn) mn = p[i];
+        if (p[i] > mx) mx = p[i];
     }
-    return false;
-}
+    bool flat = (mx - mn) < 1500;
+    bool hi = flat && mn > 26000;
+    bool lo = flat && mx < -26000;
 
-static bool fu_get_req(uint8_t rhport, audio_control_request_t const *request)
-{
-    uint8_t ch = request->bChannelNumber;
-    if (ch > USB_CHANNELS) ch = 0;
-
-    if (request->bControlSelector == AUDIO_FU_CTRL_MUTE && request->bRequest == AUDIO_CS_REQ_CUR) {
-        audio_control_cur_1_t cur = { .bCur = (uint8_t) mute_on[ch] };
-        return tud_audio_buffer_and_schedule_control_xfer(rhport,
-                   (tusb_control_request_t const *) request, &cur, sizeof(cur));
-    }
-    if (request->bControlSelector == AUDIO_FU_CTRL_VOLUME) {
-        if (request->bRequest == AUDIO_CS_REQ_RANGE) {
-            /* -50 dB .. 0 dB，步进 1 dB（单位 1/256 dB） */
-            audio_control_range_2_n_t(1) range = { .wNumSubRanges = tu_htole16(1) };
-            range.subrange[0].bMin = tu_htole16(-50 * 256);
-            range.subrange[0].bMax = tu_htole16(0);
-            range.subrange[0].bRes = tu_htole16(256);
-            return tud_audio_buffer_and_schedule_control_xfer(rhport,
-                       (tusb_control_request_t const *) request, &range, sizeof(range));
+    if (hi) {
+        if (g_dc_hi_run < 200) g_dc_hi_run++;
+    } else if (lo) {
+        if (g_dc_hi_run >= 3) {
+            audio_i2s_set_enabled(false);
+            reset_usb_boot(0, 0);          /* 不返回 */
         }
-        if (request->bRequest == AUDIO_CS_REQ_CUR) {
-            audio_control_cur_2_t cur = { .bCur = tu_htole16(volume_q8[ch]) };
-            return tud_audio_buffer_and_schedule_control_xfer(rhport,
-                       (tusb_control_request_t const *) request, &cur, sizeof(cur));
-        }
+        g_dc_hi_run = 0;
+    } else {
+        g_dc_hi_run = 0;
     }
-    return false;
 }
 
-bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request)
-{
-    audio_control_request_t const *request = (audio_control_request_t const *) p_request;
-    if (request->bEntityID == UAC2_ENTITY_CLOCK) return clk_get_req(rhport, request);
-    if (request->bEntityID == UAC2_ENTITY_FEATURE_UNIT) return fu_get_req(rhport, request);
-    return false;
+static void _as_audio_packet(struct usb_endpoint *ep) {
+    assert(ep->current_transfer);
+    struct usb_buffer *usb_buffer = usb_current_out_packet_buffer(ep);
+
+    bootsel_marker_check(usb_buffer);
+
+    DEBUG_PINS_SET(audio_timing, 1);
+    // todo deal with blocking correctly
+    struct audio_buffer *audio_buffer = take_audio_buffer(producer_pool, true);
+    DEBUG_PINS_CLR(audio_timing, 1);
+    assert(!(usb_buffer->data_len & 3u));
+    audio_buffer->sample_count = usb_buffer->data_len / 4;
+    assert(audio_buffer->sample_count);
+    assert(audio_buffer->max_sample_count >= audio_buffer->sample_count);
+    uint16_t vol_mul = audio_state.vol_mul;
+    int16_t *out = (int16_t *) audio_buffer->buffer->bytes;
+    int16_t *in = (int16_t *) usb_buffer->data;
+    for (int i = 0; i < audio_buffer->sample_count * 2; i++) {
+        out[i] = (int16_t) ((in[i] * vol_mul) >> 15u);
+    }
+
+    give_audio_buffer(producer_pool, audio_buffer);
+    // keep on truckin'
+    usb_grow_transfer(ep->current_transfer, 1);
+    usb_packet_done(ep);
 }
 
-bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request, uint8_t *buf)
-{
-    (void) rhport;
-    audio_control_request_t const *request = (audio_control_request_t const *) p_request;
-    if (request->bRequest != AUDIO_CS_REQ_CUR) return false;
+static void _as_sync_packet(struct usb_endpoint *ep) {
+    assert(ep->current_transfer);
+    DEBUG_PINS_SET(audio_timing, 2);
+    DEBUG_PINS_CLR(audio_timing, 2);
+    struct usb_buffer *buffer = usb_current_in_packet_buffer(ep);
+    assert(buffer->data_max >= 3);
+    buffer->data_len = 3;
 
-    uint8_t ch = request->bChannelNumber;
-    if (ch > USB_CHANNELS) ch = 0;
+    // todo lie thru our teeth for now
+    uint feedback = (audio_state.freq << 14u) / 1000u;
 
-    if (request->bEntityID == UAC2_ENTITY_FEATURE_UNIT) {
-        if (request->bControlSelector == AUDIO_FU_CTRL_MUTE) {
-            if (request->wLength != sizeof(audio_control_cur_1_t)) return false;
-            mute_on[ch] = ((audio_control_cur_1_t const *) buf)->bCur != 0;
-            gain_update();
+    buffer->data[0] = feedback;
+    buffer->data[1] = feedback >> 8u;
+    buffer->data[2] = feedback >> 16u;
+
+    // keep on truckin'
+    usb_grow_transfer(ep->current_transfer, 1);
+    usb_packet_done(ep);
+}
+
+static const struct usb_transfer_type as_transfer_type = {
+        .on_packet = _as_audio_packet,
+        .initial_packet_count = 1,
+};
+
+static const struct usb_transfer_type as_sync_transfer_type = {
+        .on_packet = _as_sync_packet,
+        .initial_packet_count = 1,
+};
+
+static struct usb_transfer as_transfer;
+static struct usb_transfer as_sync_transfer;
+
+static bool do_get_current(struct usb_setup_packet *setup) {
+    usb_debug("AUDIO_REQ_GET_CUR\n");
+
+    if ((setup->bmRequestType & USB_REQ_TYPE_RECIPIENT_MASK) == USB_REQ_TYPE_RECIPIENT_INTERFACE) {
+        switch (setup->wValue >> 8u) {
+            case FEATURE_MUTE_CONTROL: {
+                usb_start_tiny_control_in_transfer(audio_state.mute, 1);
+                return true;
+            }
+            case FEATURE_VOLUME_CONTROL: {
+                /* Current volume. See UAC Spec 1.0 p.77 */
+                usb_start_tiny_control_in_transfer(audio_state.volume, 2);
+                return true;
+            }
+        }
+    } else if ((setup->bmRequestType & USB_REQ_TYPE_RECIPIENT_MASK) == USB_REQ_TYPE_RECIPIENT_ENDPOINT) {
+        if ((setup->wValue >> 8u) == ENDPOINT_FREQ_CONTROL) {
+            /* Current frequency */
+            usb_start_tiny_control_in_transfer(audio_state.freq, 3);
             return true;
         }
-        if (request->bControlSelector == AUDIO_FU_CTRL_VOLUME) {
-            if (request->wLength != sizeof(audio_control_cur_2_t)) return false;
-            volume_q8[ch] = ((audio_control_cur_2_t const *) buf)->bCur;
-            gain_update();
-            return true;
+    }
+    return false;
+}
+
+// todo this seemed like aood guess, but is not correct
+uint16_t db_to_vol[91] = {
+        0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0002, 0x0002,
+        0x0002, 0x0002, 0x0003, 0x0003, 0x0004, 0x0004, 0x0005, 0x0005,
+        0x0006, 0x0007, 0x0008, 0x0009, 0x000a, 0x000b, 0x000d, 0x000e,
+        0x0010, 0x0012, 0x0014, 0x0017, 0x001a, 0x001d, 0x0020, 0x0024,
+        0x0029, 0x002e, 0x0033, 0x003a, 0x0041, 0x0049, 0x0052, 0x005c,
+        0x0067, 0x0074, 0x0082, 0x0092, 0x00a4, 0x00b8, 0x00ce, 0x00e7,
+        0x0104, 0x0124, 0x0147, 0x016f, 0x019c, 0x01ce, 0x0207, 0x0246,
+        0x028d, 0x02dd, 0x0337, 0x039b, 0x040c, 0x048a, 0x0518, 0x05b7,
+        0x066a, 0x0732, 0x0813, 0x090f, 0x0a2a, 0x0b68, 0x0ccc, 0x0e5c,
+        0x101d, 0x1214, 0x1449, 0x16c3, 0x198a, 0x1ca7, 0x2026, 0x2413,
+        0x287a, 0x2d6a, 0x32f5, 0x392c, 0x4026, 0x47fa, 0x50c3, 0x5a9d,
+        0x65ac, 0x7214, 0x7fff
+};
+
+// actually windows doesn't seem to like this in the middle, so set top range to 0db
+#define CENTER_VOLUME_INDEX 91
+
+#define ENCODE_DB(x) ((uint16_t)(int16_t)((x)*256))
+
+#define MIN_VOLUME           ENCODE_DB(-CENTER_VOLUME_INDEX)
+#define DEFAULT_VOLUME       ENCODE_DB(0)
+#define MAX_VOLUME           ENCODE_DB(count_of(db_to_vol)-CENTER_VOLUME_INDEX)
+#define VOLUME_RESOLUTION    ENCODE_DB(1)
+
+static bool do_get_minimum(struct usb_setup_packet *setup) {
+    usb_debug("AUDIO_REQ_GET_MIN\n");
+    if ((setup->bmRequestType & USB_REQ_TYPE_RECIPIENT_MASK) == USB_REQ_TYPE_RECIPIENT_INTERFACE) {
+        switch (setup->wValue >> 8u) {
+            case FEATURE_VOLUME_CONTROL: {
+                usb_start_tiny_control_in_transfer(MIN_VOLUME, 2);
+                return true;
+            }
         }
     }
-    if (request->bEntityID == UAC2_ENTITY_CLOCK &&
-        request->bControlSelector == AUDIO_CS_CTRL_SAM_FREQ) {
-        /* 只有一个采样率，接受就好 */
+    return false;
+}
+
+static bool do_get_maximum(struct usb_setup_packet *setup) {
+    usb_debug("AUDIO_REQ_GET_MAX\n");
+    if ((setup->bmRequestType & USB_REQ_TYPE_RECIPIENT_MASK) == USB_REQ_TYPE_RECIPIENT_INTERFACE) {
+        switch (setup->wValue >> 8u) {
+            case FEATURE_VOLUME_CONTROL: {
+                usb_start_tiny_control_in_transfer(MAX_VOLUME, 2);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool do_get_resolution(struct usb_setup_packet *setup) {
+    usb_debug("AUDIO_REQ_GET_RES\n");
+    if ((setup->bmRequestType & USB_REQ_TYPE_RECIPIENT_MASK) == USB_REQ_TYPE_RECIPIENT_INTERFACE) {
+        switch (setup->wValue >> 8u) {
+            case FEATURE_VOLUME_CONTROL: {
+                usb_start_tiny_control_in_transfer(VOLUME_RESOLUTION, 2);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static struct audio_control_cmd {
+    uint8_t cmd;
+    uint8_t type;
+    uint8_t cs;
+    uint8_t cn;
+    uint8_t unit;
+    uint8_t len;
+} audio_control_cmd_t;
+
+static void _audio_reconfigure() {
+    switch (audio_state.freq) {
+        case 44100:
+        case 48000:
+            break;
+        default:
+            audio_state.freq = 44100;
+    }
+    // todo hack overwriting const
+    ((struct audio_format *) producer_pool->format)->sample_freq = audio_state.freq;
+}
+
+static void audio_set_volume(int16_t volume) {
+    audio_state.volume = volume;
+    // todo interpolate
+    volume += CENTER_VOLUME_INDEX * 256;
+    if (volume < 0) volume = 0;
+    if (volume >= count_of(db_to_vol) * 256) volume = count_of(db_to_vol) * 256 - 1;
+    audio_state.vol_mul = db_to_vol[((uint16_t)volume) >> 8u];
+//    printf("VOL MUL %04x\n", audio_state.vol_mul);
+}
+
+static void audio_cmd_packet(struct usb_endpoint *ep) {
+    assert(audio_control_cmd_t.cmd == AUDIO_REQ_SetCurrent);
+    struct usb_buffer *buffer = usb_current_out_packet_buffer(ep);
+    audio_control_cmd_t.cmd = 0;
+    if (buffer->data_len >= audio_control_cmd_t.len) {
+        if (audio_control_cmd_t.type == USB_REQ_TYPE_RECIPIENT_INTERFACE) {
+            switch (audio_control_cmd_t.cs) {
+                case FEATURE_MUTE_CONTROL: {
+                    audio_state.mute = buffer->data[0];
+                    usb_warn("Set Mute %d\n", buffer->data[0]);
+                    break;
+                }
+                case FEATURE_VOLUME_CONTROL: {
+                    audio_set_volume(*(int16_t *) buffer->data);
+                    break;
+                }
+            }
+
+        } else if (audio_control_cmd_t.type == USB_REQ_TYPE_RECIPIENT_ENDPOINT) {
+            if (audio_control_cmd_t.cs == ENDPOINT_FREQ_CONTROL) {
+                uint32_t new_freq = (*(uint32_t *) buffer->data) & 0x00ffffffu;
+                usb_warn("Set freq %d\n", new_freq == 0xffffffu ? -1 : (int) new_freq);
+
+                if (audio_state.freq != new_freq) {
+                    audio_state.freq = new_freq;
+                    _audio_reconfigure();
+                }
+            }
+        }
+    }
+    usb_start_empty_control_in_transfer_null_completion();
+    // todo is there error handling?
+}
+
+
+static const struct usb_transfer_type _audio_cmd_transfer_type = {
+        .on_packet = audio_cmd_packet,
+        .initial_packet_count = 1,
+};
+
+static bool as_set_alternate(struct usb_interface *interface, uint alt) {
+    assert(interface == &as_op_interface);
+    usb_warn("SET ALTERNATE %d\n", alt);
+    return alt < 2;
+}
+
+static bool do_set_current(struct usb_setup_packet *setup) {
+#ifndef NDEBUG
+    usb_warn("AUDIO_REQ_SET_CUR\n");
+#endif
+
+    if (setup->wLength && setup->wLength < 64) {
+        audio_control_cmd_t.cmd = AUDIO_REQ_SetCurrent;
+        audio_control_cmd_t.type = setup->bmRequestType & USB_REQ_TYPE_RECIPIENT_MASK;
+        audio_control_cmd_t.len = (uint8_t) setup->wLength;
+        audio_control_cmd_t.unit = setup->wIndex >> 8u;
+        audio_control_cmd_t.cs = setup->wValue >> 8u;
+        audio_control_cmd_t.cn = (uint8_t) setup->wValue;
+        usb_start_control_out_transfer(&_audio_cmd_transfer_type);
         return true;
     }
     return false;
 }
 
-bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request)
-{
-    (void) rhport;
-    uint8_t const itf = tu_u16_low(tu_le16toh(p_request->wIndex));
-    uint8_t const alt = tu_u16_low(tu_le16toh(p_request->wValue));
+static bool ac_setup_request_handler(__unused struct usb_interface *interface, struct usb_setup_packet *setup) {
+    setup = __builtin_assume_aligned(setup, 4);
+    if (USB_REQ_TYPE_TYPE_CLASS == (setup->bmRequestType & USB_REQ_TYPE_TYPE_MASK)) {
+        switch (setup->bRequest) {
+            case AUDIO_REQ_SetCurrent:
+                return do_set_current(setup);
 
-    if (itf == ITF_NUM_AUDIO_STREAMING) {
-        streaming = (alt != 0);
-        if (!streaming) {
-            dbg("[usb] stream stop\n");
-        } else {
-            dbg("[usb] stream start 48k/16bit/stereo\n");
+            case AUDIO_REQ_GetCurrent:
+                return do_get_current(setup);
+
+            case AUDIO_REQ_GetMinimum:
+                return do_get_minimum(setup);
+
+            case AUDIO_REQ_GetMaximum:
+                return do_get_maximum(setup);
+
+            case AUDIO_REQ_GetResolution:
+                return do_get_resolution(setup);
+
+            default:
+                break;
         }
     }
-    return true;
+    return false;
 }
 
-bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const *p_request)
-{
-    (void) rhport;
-    (void) p_request;
-    streaming = false;
-    return true;
+bool _as_setup_request_handler(__unused struct usb_endpoint *ep, struct usb_setup_packet *setup) {
+    setup = __builtin_assume_aligned(setup, 4);
+    if (USB_REQ_TYPE_TYPE_CLASS == (setup->bmRequestType & USB_REQ_TYPE_TYPE_MASK)) {
+        switch (setup->bRequest) {
+            case AUDIO_REQ_SetCurrent:
+                return do_set_current(setup);
+
+            case AUDIO_REQ_GetCurrent:
+                return do_get_current(setup);
+
+            case AUDIO_REQ_GetMinimum:
+                return do_get_minimum(setup);
+
+            case AUDIO_REQ_GetMaximum:
+                return do_get_maximum(setup);
+
+            case AUDIO_REQ_GetResolution:
+                return do_get_resolution(setup);
+
+            default:
+                break;
+        }
+    }
+    return false;
 }
 
-/* 反馈方式：按 FIFO 水位自动算（消费速率由 I2S 决定，见主循环） */
-void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf, audio_feedback_params_t *feedback_param)
-{
-    (void) func_id;
-    (void) alt_itf;
-    feedback_param->method = AUDIO_FEEDBACK_METHOD_FIFO_COUNT;
-    feedback_param->sample_freq = USB_AC_FS;
+void usb_sound_card_init() {
+    //msd_interface.setup_request_handler = msd_setup_request_handler;
+    usb_interface_init(&ac_interface, &audio_device_config.ac_interface, NULL, 0, true);
+    ac_interface.setup_request_handler = ac_setup_request_handler;
+
+    static struct usb_endpoint *const op_endpoints[] = {
+            &ep_op_out, &ep_op_sync
+    };
+    usb_interface_init(&as_op_interface, &audio_device_config.as_op_interface, op_endpoints, count_of(op_endpoints),
+                       true);
+    as_op_interface.set_alternate_handler = as_set_alternate;
+    ep_op_out.setup_request_handler = _as_setup_request_handler;
+    as_transfer.type = &as_transfer_type;
+    usb_set_default_transfer(&ep_op_out, &as_transfer);
+    as_sync_transfer.type = &as_sync_transfer_type;
+    usb_set_default_transfer(&ep_op_sync, &as_sync_transfer);
+
+    static struct usb_interface *const boot_device_interfaces[] = {
+            &ac_interface,
+            &as_op_interface,
+    };
+    __unused struct usb_device *device = usb_device_init(&boot_device_descriptor, &audio_device_config.descriptor,
+                                                         boot_device_interfaces, count_of(boot_device_interfaces),
+                                                         _get_descriptor_string);
+    assert(device);
+    audio_set_volume(DEFAULT_VOLUME);
+    _audio_reconfigure();
+//    device->on_configure = _on_configure;
+    usb_device_start();
 }
 
-void tud_mount_cb(void)    { dbg("[usb] mounted\n"); }
-void tud_umount_cb(void)   { streaming = false; }
-void tud_suspend_cb(bool remote_wakeup_en) { (void) remote_wakeup_en; streaming = false; }
-void tud_resume_cb(void)   { }
+static void core1_worker() {
+    audio_i2s_set_enabled(true);
+}
 
-/* ====================================================================
- * 主循环
- * ==================================================================== */
-int main(void)
-{
-    /* 连续 3 次都没能正常起来（USB 主机没认到）→ 自动进 BOOTSEL，省得拔插按键 */
-    if (watchdog_hw->scratch[0] >= 3) {
-        watchdog_hw->scratch[0] = 0;
-        reset_usb_boot(0, 0);
+int main(void) {
+    set_sys_clock_48mhz();
+
+    stdout_uart_init();
+
+    //gpio_debug_pins_init();
+    puts("pico-usb-dac (UAC1) ready");
+
+#ifndef NDEBUG
+    for(uint i=0;i<count_of(audio_device_config.as_audio.format.freqs);i++) {
+        uint freq = audio_device_config.as_audio.format.freqs[i].Byte1 |
+                (audio_device_config.as_audio.format.freqs[i].Byte2 << 8u) |
+                (audio_device_config.as_audio.format.freqs[i].Byte3 << 16u);
+        assert(freq <= AUDIO_FREQ_MAX);
     }
-    watchdog_hw->scratch[0] = watchdog_hw->scratch[0] + 1;
-    watchdog_enable(8000, 1);
+#endif
+    // initialize for 48k we allow changing later
+    struct audio_format audio_format_48k = {
+            .format = AUDIO_BUFFER_FORMAT_PCM_S16,
+            .sample_freq = 48000,
+            .channel_count = 2,
+    };
 
-    volume_q8[0] = 0;
-    volume_q8[1] = 0;
-    volume_q8[2] = 0;
-    gain_update();
+    struct audio_buffer_format producer_format = {
+            .format = &audio_format_48k,
+            .sample_stride = 4
+    };
 
-    tusb_rhport_init_t dev_init = { .role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_FULL };
-    tusb_init(0, &dev_init);
+    producer_pool = audio_new_producer_pool(&producer_format, 8, 48); // todo correct size
+    bool __unused ok;
+    struct audio_i2s_config config = {
+            .data_pin = PICO_AUDIO_I2S_DATA_PIN,
+            .clock_pin_base = PICO_AUDIO_I2S_CLOCK_PIN_BASE,
+            .dma_channel = 0,
+            .pio_sm = 0,
+    };
 
-    ap = init_audio(USB_AC_FS);
-    if (!ap) {
-        /* I2S 起不来就不喂狗，让它自然重启，3 次后自动进 BOOTSEL */
-        while (true) sleep_ms(1000);
+    const struct audio_format *output_format;
+    output_format = audio_i2s_setup(&audio_format_48k, &config);
+    if (!output_format) {
+        panic("PicoAudio: Unable to open audio device.\n");
     }
 
-    /* 15 s 内主机没认到设备（描述符有问题 / USB 没通）→ 当作启动失败重启，
-       3 次之后上面的 scratch 判断会把板子送进 BOOTSEL。 */
-    uint32_t t0 = to_ms_since_boot(get_absolute_time());
-    while (!tud_mounted()) {
-        tud_task();
-        watchdog_update();
-        sleep_ms(1);
-        if (to_ms_since_boot(get_absolute_time()) - t0 > 15000) {
-            watchdog_reboot(0, 0, 0);
-        }
-    }
+    ok = audio_i2s_connect_extra(producer_pool, false, 2, 96, NULL);
+    assert(ok);
+    usb_sound_card_init();
 
-    watchdog_hw->scratch[0] = 0;    /* 启动成功 */
-    dbg("[boot] usb-dac ready: 48000 Hz / 16 bit / stereo\n");
-
-    uint32_t hb_last = to_ms_since_boot(get_absolute_time());
-    uint32_t f_last = 0, u_last = 0;
-
-    while (true) {
-        tud_task();
-        watchdog_update();
-
-        /* CDC 输入：b = 进 BOOTSEL（方便重刷） */
-        if (tud_cdc_available()) {
-            char c;
-            if (tud_cdc_read(&c, 1) == 1 && (c == 'b' || c == 'B')) {
-                dbg("[usb] reboot to BOOTSEL\n");
-                sleep_ms(50);
-                reset_usb_boot(0, 0);
-            }
-        }
-
-        /* 装缓冲：节奏由 I2S 决定 */
-        struct audio_buffer *buffer = take_audio_buffer(ap, false);
-        if (!buffer) continue;
-
-        uint32_t n = buffer->max_sample_count;
-        uint32_t need = n * FRAME_BYTES;
-        int16_t *out = (int16_t *) buffer->buffer->bytes;
-
-        uint16_t avail = tud_audio_available();
-        if (avail >= need) {
-            tud_audio_read(out, (uint16_t) need);
-            frames_in += n;
-        } else {
-            uint16_t got = (uint16_t) (avail - (avail % FRAME_BYTES));
-            if (got) {
-                tud_audio_read(out, got);
-                frames_in += got / FRAME_BYTES;
-            }
-            memset((uint8_t *) out + got, 0, need - got);
-            silence_frames += (need - got) / FRAME_BYTES;
-            if (streaming) underruns++;
-        }
-
-        /* 宿主音量/静音（UAC2 功能单元） */
-        if (gain_cached != gain_now) {
-            gain_now = gain_cached;
-        }
-        if (gain_now != 1.0f) {
-            for (uint32_t i = 0; i < n * USB_CHANNELS; i++) {
-                int32_t s = (int32_t) ((float) out[i] * gain_now);
-                if (s > 32767) s = 32767;
-                if (s < -32768) s = -32768;
-                out[i] = (int16_t) s;
-            }
-        }
-
-        buffer->sample_count = n;
-        give_audio_buffer(ap, buffer);
-        buffers_out++;
-
-        /* 每 2 s 一行状态 */
-        uint32_t now = to_ms_since_boot(get_absolute_time());
-        if (now - hb_last >= 2000) {
-            float gdb = 20.0f * log10f(gain_now > 0.0001f ? gain_now : 0.0001f);
-            dbg("[stat] %s  buf=%lu  in=%lu f  under=%lu  silence=%lu f  vol=%.1f dB%s  fifo=%u B\n",
-                streaming ? "stream" : "idle  ",
-                (unsigned long) buffers_out,
-                (unsigned long) (frames_in - f_last),
-                (unsigned long) (underruns - u_last),
-                (unsigned long) silence_frames,
-                gdb,
-                mute_on[0] ? " (muted)" : "",
-                tud_audio_available());
-            f_last = frames_in;
-            u_last = underruns;
-            hb_last = now;
-        }
-    }
+    multicore_launch_core1(core1_worker);
+    printf("HAHA %04x %04x %04x %04x\n", MIN_VOLUME, DEFAULT_VOLUME, MAX_VOLUME, VOLUME_RESOLUTION);
+    // MSD is irq driven
+    while (1) __wfi();
 }
